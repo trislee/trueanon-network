@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<div id="sidebar" class="sidebar">
+  <button type="button" class="sidebar-close" aria-label="Close">&lt;</button>
+  <div class="sidebar-content">
+    <h1 class="sidebar-title"></h1>
+    <p class="sidebar-date"></p>
+    <div class="sidebar-episodes"></div>
+    <img class="sidebar-image" alt="" />
+    <div class="sidebar-description"></div>
+    <div class="sidebar-tags"></div>
+    <a class="sidebar-cta" href="#" target="_blank" rel="noopener">Listen on Patreon</a>
+  </div>
+</div>
+<div class="search-bar">
+  <label class="search-label" for="search-input">Search episode titles, descriptions, or tags</label>
+  <input type="search" id="search-input" class="search-input" placeholder="Search &quot;9/11&quot;..." aria-label="Search" />
+</div>
+<div class="svg-container">
+  <svg id="svg">
+    <g class="full-network-graph"></g>
+  </svg>
+</div>
+<link rel="stylesheet" href="styles.css">
+
+<body>
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <script>
+
+    const width = 928;
+    const height = 600;
+    const linkedByIndex = {};
+    const options = {
+      linkStrokeWidth: (l) => edgeScaling,
+      linkStroke: "#aaa",
+      nodeStrokeOpacity: 1,
+      linkStrokeOpacity: 1,
+      linkStrokeLinecap: "butt",
+      nodeFill: "#000",
+      nodeStrokeWidth: 1,
+      nodeStroke: "#fff",
+    };
+
+    const nodeId = (d) => d.key;
+    const linkSource = (d) => d.source;
+    const linkTarget = (d) => d.target;
+    const textScaling = 0.7;
+    const nodeScaling = 2;
+    const edgeScaling = 0.25;
+    const LABEL_SIZE_THRESHOLD = 10;
+
+    d3.json("dataset.json").then(function (data) {
+
+      function intern(value) {
+        return value !== null && typeof value === "object"
+          ? value.valueOf()
+          : value;
+      }
+
+      const clusterColorById = (data.clusters || []).reduce((acc, c) => {
+        acc[c.key] = c.color;
+        return acc;
+      }, {});
+      if (Object.keys(clusterColorById).length === 0 && data.nodes.length > 0) {
+        const categories = [...new Set(data.nodes.map((n) => n.category ?? n.cluster ?? "default"))];
+        const scale = d3.scaleOrdinal(d3.schemeCategory10).domain(categories);
+        categories.forEach((cat) => (clusterColorById[cat] = scale(cat)));
+      }
+      clusterColorById.tag = clusterColorById.tag || "#E67E22";
+      clusterColorById.podcast = clusterColorById.podcast || "#555";
+
+      // Edges in JSON are [sourceKey, targetKey]; D3 expects { source, target }
+      const networkData = {
+        nodes: data.nodes,
+        links: (data.edges || []).map((e) => ({ source: e[0], target: e[1], weight: 1 })),
+      };
+
+      function isConnected(a, b) {
+        return (
+          linkedByIndex[`${a.id},${b.id}`] ||
+          linkedByIndex[`${b.id},${a.id}`] ||
+          a.id === b.id
+        );
+      }
+
+      function fade(trueOpacity, falseOpacity, nodeColor, linkColor, linkWidthMultiplier) {
+        return function (event, d) {
+          if (sidebarEl && sidebarEl.classList.contains("open")) return;
+          const strokeFn = function (o) {
+            return isConnected(d, o) ? nodeColor : options.nodeStroke;
+          };
+          node.select("circle").attr("stroke", strokeFn);
+          node.select("rect.node-image-stroke").attr("stroke", strokeFn);
+          const isIncident = (o) => o.source === d || o.target === d;
+          link
+            .attr("stroke", (o) => isIncident(o) ? linkColor : options.linkStroke)
+            .attr("stroke-opacity", (o) => isIncident(o) ? trueOpacity : falseOpacity)
+            .attr("stroke-width", (o, i) => isIncident(o) ? linkWidthMultiplier * W[i] : W[i]);
+        };
+      }
+
+      const N = d3.map(networkData.nodes, nodeId).map(intern);
+      const LS = d3.map(networkData.links, linkSource).map(intern);
+      const LT = d3.map(networkData.links, linkTarget).map(intern);
+      const nodeTitle = (_, i) => N[i];
+      const T = d3.map(networkData.nodes, nodeTitle);
+      const W = d3.map(networkData.links, options.linkStrokeWidth);
+      const R = d3.map(networkData.nodes, (n) => nodeScaling * (n.size != null ? +n.size : 5));
+
+      // Force-directed: no fixed x,y; simulation assigns positions.
+      const nodes = d3.map(networkData.nodes, (raw, i) => ({
+        id: N[i],
+        radius: R[i],
+        label: raw.title ?? raw.label,
+        cluster: raw.cluster ?? raw.category,
+        views: raw.views != null ? +raw.views : null,
+        content: raw.content,
+        teaser: raw.teaser ?? raw.teaser_text ?? "",
+        published_at: raw.published_at,
+        rawSize: raw.size != null ? +raw.size : null,
+        thumbnail: raw.thumbnail,
+        url: raw.url,
+      }));
+      const links = d3.map(networkData.links, (_, i) => ({
+        source: LS[i],
+        target: LT[i],
+      }));
+
+      links.forEach((d) => {
+        linkedByIndex[`${d.source},${d.target}`] = 1;
+      });
+
+      // Tuned for a denser, more compact layout.
+      const forceLink = d3
+        .forceLink(links)
+        .id((d) => d.id)
+        .distance(40)
+        .strength(0.3);
+      const forceCollide = d3
+        .forceCollide()
+        .radius((d) => (d.cluster === "podcast" ? 2 * d.radius + 1 : d.radius + 1))
+        .iterations(3);
+
+      const simulation = d3
+        .forceSimulation(nodes)
+        .force("link", forceLink)
+        .force("charge", d3.forceManyBody().strength(-15))
+        .force("center", d3.forceCenter(width / 2, height / 2).strength(0.15))
+        .force("collide", forceCollide)
+        .on("tick", ticked);
+
+      d3.select("#svg")
+        .attr("viewBox", [0, 0, width, height])
+        .attr("preserveAspectRatio", "xMidYMid meet");
+      const parent = d3.select(".full-network-graph");
+
+      const sidebarEl = document.getElementById("sidebar");
+      const sidebarTitle = sidebarEl.querySelector(".sidebar-title");
+      const sidebarDate = sidebarEl.querySelector(".sidebar-date");
+      const sidebarEpisodes = sidebarEl.querySelector(".sidebar-episodes");
+      const sidebarImage = sidebarEl.querySelector(".sidebar-image");
+      const sidebarDescription = sidebarEl.querySelector(".sidebar-description");
+      const sidebarTags = sidebarEl.querySelector(".sidebar-tags");
+      const sidebarCta = sidebarEl.querySelector(".sidebar-cta");
+      const searchInputEl = document.querySelector(".search-input");
+
+      let sidebarOpenNode = null;
+      let sidebarFocusNode = null;
+      let searchMatchSet = null;
+
+      function getHighlightSet(focusNode) {
+        const set = new Set([focusNode]);
+        links.forEach((l) => {
+          if (l.source === focusNode) set.add(l.target);
+          if (l.target === focusNode) set.add(l.source);
+        });
+        return set;
+      }
+
+      function getSearchMatchSet(query) {
+        const q = (query || "").trim().toLowerCase();
+        if (!q) return null;
+        const set = new Set();
+        nodes.forEach((d) => {
+          const label = (d.label != null ? String(d.label) : "").toLowerCase();
+          const content = (d.content != null ? String(d.content) : "").toLowerCase();
+          const teaser = (d.teaser != null ? String(d.teaser) : "").toLowerCase();
+          if (label.includes(q) || content.includes(q) || teaser.includes(q)) set.add(d);
+        });
+        return set.size ? set : null;
+      }
+
+      const nodeHighlightColor = "#f00";
+      const linkHighlightColor = "#f00";
+
+      function applyHighlight(focusNode, searchOverride) {
+        if (searchOverride === undefined) searchOverride = searchMatchSet;
+        sidebarFocusNode = focusNode;
+        const set = searchOverride != null ? searchOverride : (focusNode ? getHighlightSet(focusNode) : null);
+        const MUTED_OPACITY = 0.15;
+        const isHighlightEdge = (d) => focusNode && (d.source === focusNode || d.target === focusNode);
+        node.select("circle")
+          .attr("stroke", (d) => set && set.has(d) ? nodeHighlightColor : options.nodeStroke)
+          .attr("stroke-opacity", (d) => (!set || set.has(d)) ? options.nodeStrokeOpacity : MUTED_OPACITY)
+          .attr("fill-opacity", (d) => (!set || set.has(d)) ? 1 : MUTED_OPACITY);
+        node.select("rect.node-image-stroke")
+          .attr("stroke", (d) => set && set.has(d) ? nodeHighlightColor : options.nodeStroke)
+          .attr("stroke-opacity", (d) => (!set || set.has(d)) ? options.nodeStrokeOpacity : MUTED_OPACITY);
+        node.select("image")
+          .attr("opacity", (d) => (!set || set.has(d)) ? 1 : MUTED_OPACITY);
+        link
+          .attr("stroke", (d) => isHighlightEdge(d) ? linkHighlightColor : options.linkStroke)
+          .attr("stroke-opacity", (d) => (!set || isHighlightEdge(d)) ? options.linkStrokeOpacity : MUTED_OPACITY)
+          .attr("stroke-width", (d, i) => isHighlightEdge(d) ? 2 * W[i] : W[i]);
+        label.attr("opacity", (d) => (!set || set.has(d)) ? 1 : MUTED_OPACITY);
+        Array.from(sidebarTags.querySelectorAll(".sidebar-tag")).forEach((pill) => {
+          pill.classList.toggle("sidebar-tag--selected", pill._tagNode === sidebarFocusNode);
+        });
+      }
+
+      function openSidebar(d) {
+        sidebarOpenNode = d;
+        sidebarFocusNode = d;
+        sidebarEl.classList.remove("sidebar--tag");
+        if (d.cluster === "podcast") {
+          sidebarTitle.textContent = d.label != null ? d.label : "Podcast " + d.id;
+          sidebarDate.textContent = d.published_at != null
+            ? new Date(d.published_at).toLocaleDateString(undefined, { month: "numeric", day: "numeric", year: "2-digit" })
+            : "";
+          if (d.thumbnail) {
+            sidebarImage.src = d.thumbnail;
+            sidebarImage.style.display = "";
+          } else {
+            sidebarImage.style.display = "none";
+          }
+          sidebarDescription.innerHTML = d.content != null ? d.content : "";
+          sidebarDescription.style.display = "";
+          const connected = links.filter((l) => l.source === d || l.target === d)
+            .map((l) => (l.source === d ? l.target : l.source))
+            .filter((o) => o.cluster === "tag");
+          sidebarTags.innerHTML = "";
+          connected.forEach((tagNode) => {
+            const pill = document.createElement("span");
+            pill.className = "sidebar-tag";
+            pill.textContent = tagNode.label != null ? tagNode.label : "Tag " + tagNode.id;
+            pill._tagNode = tagNode;
+            pill.addEventListener("click", (e) => {
+              e.stopPropagation();
+              const next = pill._tagNode === sidebarFocusNode ? sidebarOpenNode : pill._tagNode;
+              applyHighlight(next);
+            });
+            sidebarTags.appendChild(pill);
+          });
+          applyHighlight(d);
+          sidebarCta.href = d.url || "#";
+          sidebarCta.style.display = d.url ? "" : "none";
+        } else if (d.cluster === "tag") {
+          sidebarEl.classList.add("sidebar--tag");
+          sidebarTitle.textContent = d.label != null ? d.label : "Tag " + d.id;
+          const connectedPodcasts = links
+            .filter((l) => l.source === d || l.target === d)
+            .map((l) => (l.source === d ? l.target : l.source))
+            .filter((o) => o.cluster === "podcast");
+          sidebarDate.textContent = connectedPodcasts.length + " episode" + (connectedPodcasts.length === 1 ? "" : "s") + " with this tag";
+          const fallbackLogo = "https://podcast.trueanon.com/static/media/trueanon_logo.4aac01de3aaf33e4ac41.png";
+          sidebarEpisodes.innerHTML = "";
+          connectedPodcasts.forEach((episode) => {
+            const row = document.createElement("button");
+            row.type = "button";
+            row.className = "sidebar-episode";
+            const img = document.createElement("img");
+            img.className = "sidebar-episode-thumb";
+            img.src = episode.thumbnail || fallbackLogo;
+            img.alt = "";
+            const span = document.createElement("span");
+            span.className = "sidebar-episode-title";
+            span.textContent = episode.label != null ? episode.label : "Episode " + episode.id;
+            row.appendChild(img);
+            row.appendChild(span);
+            row._episode = episode;
+            row.addEventListener("click", (e) => {
+              e.stopPropagation();
+              openSidebar(episode);
+            });
+            sidebarEpisodes.appendChild(row);
+          });
+          applyHighlight(d);
+        } else {
+          sidebarTitle.textContent = d.label != null ? d.label : "Node " + d.id;
+          sidebarDate.textContent = d.cluster != null ? d.cluster : "";
+          sidebarEpisodes.innerHTML = "";
+          sidebarImage.style.display = "none";
+          sidebarDescription.textContent = "";
+          sidebarDescription.style.display = "";
+          sidebarTags.innerHTML = "";
+          sidebarCta.style.display = "none";
+        }
+        sidebarEl.classList.add("open");
+      }
+
+      function closeSidebar() {
+        sidebarEl.classList.remove("open");
+        sidebarOpenNode = null;
+        sidebarFocusNode = null;
+        applyHighlight(null);
+      }
+
+      sidebarEl.querySelector(".sidebar-close").addEventListener("click", closeSidebar);
+
+      if (searchInputEl) {
+        searchInputEl.addEventListener("input", () => {
+          searchMatchSet = getSearchMatchSet(searchInputEl.value);
+          applyHighlight(sidebarFocusNode, searchMatchSet);
+        });
+      }
+
+      const link = parent
+        .append("g")
+        .attr("stroke", options.linkStroke)
+        .attr("stroke-opacity", options.linkStrokeOpacity)
+        .attr("stroke-linecap", options.linkStrokeLinecap)
+        .attr("class", "links")
+        .selectAll("line")
+        .data(links)
+        .join("line")
+        .attr("stroke-width", (d, i) => W[i]);
+
+      const node = parent
+        .append("g")
+        .attr("class", "nodes")
+        .selectAll("g.node")
+        .data(nodes)
+        .join("g")
+        .attr("class", (d) => "node " + (d.cluster === "podcast" ? "node--podcast" : "node--tag"))
+        .on("click", (event, d) => { event.stopPropagation(); openSidebar(d); })
+        .on("mouseover.fade", fade(1, options.linkStrokeOpacity, "#f00", "#f00", 2))
+        .on("mouseout.fade", function (event, d) {
+          if (sidebarEl && sidebarEl.classList.contains("open")) return;
+          fade(options.linkStrokeOpacity, options.linkStrokeOpacity, options.nodeStroke, options.linkStroke, 1)(event, d);
+          if (sidebarFocusNode) applyHighlight(sidebarFocusNode);
+        });
+
+      node.each(function (d) {
+        const g = d3.select(this);
+        if (g.select("circle").empty()) g.append("circle");
+        if (g.select("image").empty()) g.append("image");
+        if (d.cluster === "podcast" && g.select("rect.node-image-stroke").empty()) {
+          g.insert("rect", "image")
+            .attr("class", "node-image-stroke")
+            .attr("x", (d) => -2 * d.radius)
+            .attr("y", (d) => -2 * d.radius)
+            .attr("width", (d) => 4 * d.radius)
+            .attr("height", (d) => 4 * d.radius)
+            .attr("fill", "none")
+            .attr("stroke", options.nodeStroke)
+            .attr("stroke-opacity", options.nodeStrokeOpacity)
+            .attr("stroke-width", options.nodeStrokeWidth);
+        }
+      });
+      node.select("circle")
+        .attr("cx", 0)
+        .attr("cy", 0)
+        .attr("r", (d) => d.radius)
+        .attr("fill", (d) => (d && clusterColorById[d.cluster]) || options.nodeFill)
+        .attr("stroke", options.nodeStroke)
+        .attr("stroke-opacity", options.nodeStrokeOpacity)
+        .attr("stroke-width", options.nodeStrokeWidth)
+        .attr("visibility", (d) => (d.cluster === "podcast" ? "hidden" : "visible"));
+      const fallbackLogo = "https://podcast.trueanon.com/static/media/trueanon_logo.4aac01de3aaf33e4ac41.png";
+      node.select("image")
+        .attr("href", (d) => (d.cluster === "podcast" ? (d.thumbnail || fallbackLogo) : ""))
+        .attr("x", (d) => (d.cluster === "podcast" ? -2 * d.radius : -d.radius))
+        .attr("y", (d) => (d.cluster === "podcast" ? -2 * d.radius : -d.radius))
+        .attr("width", (d) => (d.cluster === "podcast" ? 4 * d.radius : 2 * d.radius))
+        .attr("height", (d) => (d.cluster === "podcast" ? 4 * d.radius : 2 * d.radius))
+        .attr("preserveAspectRatio", "xMidYMid slice")
+        .attr("visibility", (d) => (d.cluster === "podcast" ? "visible" : "hidden"));
+
+      const label = parent
+        .append("g")
+        .attr("class", "labels")
+        .style("pointer-events", "none")
+        .selectAll("text")
+        .data(nodes)
+        .join("text")
+        .text((d) => d.label || "")
+        .attr("text-anchor", "middle")
+        .attr("dominant-baseline", "middle")
+        .attr("fill", "#eee")
+        .attr("font-family", "sans-serif")
+        .attr("font-size", (d) => `${Math.max(6, d.radius * textScaling)}px`);
+
+      node.attr("id", (d, i) => "channel_" + T[i]);
+
+      let currentTransform = d3.zoomIdentity;
+
+      function updateLabelVisibility() {
+        const k = currentTransform.k;
+        label.attr(
+          "visibility",
+          (d) => (d.cluster === "podcast" ? "hidden" : (d.radius * k >= LABEL_SIZE_THRESHOLD ? "visible" : "hidden"))
+        );
+      }
+
+      const zoom = d3
+        .zoom()
+        .on("zoom", (e) => {
+          currentTransform = e.transform;
+          d3.select("#svg g").attr("transform", e.transform);
+          updateLabelVisibility();
+        });
+
+      d3.select("#svg").call(zoom).on("click", closeSidebar);
+
+      const initialScale = 0.9;
+      const cx = width / 2;
+      const cy = height / 2;
+      const initialTransform = d3.zoomIdentity
+        .translate(cx * (1 - initialScale), cy * (1 - initialScale))
+        .scale(initialScale);
+      d3.select("#svg").call(zoom.transform, initialTransform);
+      updateLabelVisibility();
+
+      function ticked() {
+        link
+          .attr("x1", (d) => d.source.x)
+          .attr("y1", (d) => d.source.y)
+          .attr("x2", (d) => d.target.x)
+          .attr("y2", (d) => d.target.y);
+        node.attr("transform", (d) => `translate(${d.x},${d.y})`);
+        label.attr("x", (d) => d.x).attr("y", (d) => d.y);
+      }
+    });
+
+  </script>
+</body>
